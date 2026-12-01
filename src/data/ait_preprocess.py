@@ -101,7 +101,45 @@ def describe_files(files: list[LogFile]) -> pd.DataFrame:
     ])
 
 
+# ------------ 4. Reading labels and log files --------------
 
+def load_labels(label_path: Path | None) -> dict[int, list[str]]:
+    """Label file to {line_number: [attack labels]}. Line numbers are 1-indexed, as in AIT.
+        - dropped 'rules', its for debugging only when creating the dataset. Not for training.
+    """
+    if label_path is None:              # no label file so every line is benign
+        return {}
+
+    labels = {}
+    with open(label_path) as f:
+        for raw in f:
+            if raw.strip():                                  # skip blank lines
+                record = json.loads(raw)                     # {"line": 2079, "labels": [...], "rules": {...}}
+                labels[record["line"]] = record["labels"]    # keep only what we need
+    return labels
+
+
+def read_log_file(log_file: LogFile) -> pd.DataFrame:
+    """One raw log file → one row per line, with its attack labels attached (None = benign)."""
+    labels = load_labels(log_file.label_path)
+
+    with open(log_file.log_path, errors="replace") as f:
+        lines = [line.rstrip("\n") for line in f]
+
+    # Sanity check: every label must point to a line that exists.
+    orphans = [n for n in labels if not 1 <= n <= len(lines)]
+    if orphans:
+        raise ValueError(f"{log_file.log_path}: {len(orphans)} labels point outside the file, e.g. line {orphans[0]}")
+
+    line_numbers = range(1, len(lines) + 1)     #! <<<<<--------- 1-indexed, like the labels. (Upstream: range(len(lines)) → off by one)
+    return pd.DataFrame({
+        "source":  log_file.source.name,
+        "host":    log_file.source.host,
+        "file":    log_file.log_path.name,
+        "line":    line_numbers,
+        "content": lines,
+        "labels":  [labels.get(n) for n in line_numbers],
+    })
 
 
 
