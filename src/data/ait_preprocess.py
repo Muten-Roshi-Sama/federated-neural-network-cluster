@@ -330,7 +330,63 @@ def build_timeline(tables: list[pd.DataFrame], start: pd.Timestamp, end: pd.Time
 
 
 
+# ------------------- 8. One silo, end to end ------------------------------------------------------
 
+class AITSilo:
+    """One AIT testbed (e.g. "fox"): run the pipeline once, save it as parquet, load it back in seconds.
+
+    Usage:
+        fox = AITSilo("fox")
+        fox.files()          # what will be read — check first
+        fox.run()            # raw logs -> one labeled timeline   (minutes)
+        fox.save()           # datasets/processed/ait/fox.parquet
+        fox.load()           # later sessions: read the parquet   (seconds)
+    """
+
+    def __init__(self, name: str, sources: list[LogSource] = SOURCES):
+        self.name = name
+        self.sources = sources
+        self.df: pd.DataFrame | None = None        # filled by run() or load()
+
+    @property
+    def out_path(self) -> Path:
+        return OUT_ROOT / f"{self.name}.parquet"
+
+    def files(self) -> pd.DataFrame:
+        """Which files run() would read (Part 3). Look at this before running."""
+        return describe_files(find_log_files(self.name, self.sources))
+
+    def run(self) -> pd.DataFrame:
+        """Raw logs → one labeled, time-sorted table (Parts 3–7)."""
+        start, end = simulation_window(self.name)
+        tables = []
+        for f in find_log_files(self.name, self.sources):
+            t = read_log_file(f)                  # Part 4: lines + labels
+            t = add_timestamps(t, start.year)     # Part 5: UTC datetime
+            t = expand_json_lines(t)              # Part 6: CPU numbers
+            tables.append(t)
+        self.df = build_timeline(tables, start, end)   # Part 7
+        return self.df
+
+    def save(self) -> Path:
+        if self.df is None:
+            raise RuntimeError("Nothing to save. Call run() first.")
+        OUT_ROOT.mkdir(parents=True, exist_ok=True)
+        self.df.to_parquet(self.out_path, index=False)
+        print(f"saved → {self.out_path}  ({self.out_path.stat().st_size / 1e6:.1f} MB)")
+        return self.out_path
+
+    def load(self) -> pd.DataFrame:
+        if not self.out_path.exists():
+            raise FileNotFoundError(f"{self.out_path} not found. Run AITSilo('{self.name}').run() and .save() first.")
+        self.df = pd.read_parquet(self.out_path)
+        return self.df
+
+    def summary(self) -> pd.DataFrame:
+        """Lines and attack lines per source — the sanity-check table."""
+        if self.df is None:
+            raise RuntimeError("No data. Call run() or load() first.")
+        return self.df.groupby("source")["attack"].agg(lines="size", attacks="sum")
 
 
 
