@@ -1,18 +1,3 @@
-"""AIT-LDS v2.1 preprocessing: raw logs + labels → one labeled, time-sorted table per silo.
-
-Adapted from the AITv2.0 pipeline by AnomalyDetectionForAPTs:
-https://github.com/AnomalyDetectionForAPTs/AITv2.0-Multi-Attack-Dataset-Processing-Pipeline
-
-Changes vs. original:
-    - original used the v2.0 dataset, I use the newer v2.1.
-    - label line numbers are 1-indexed (original attached each label to the next line)
-    - every label file is used, not only the first one per source
-    - sources without label files no longer crash
-    - lines outside the simulation window (dataset.yaml) are dropped
-    - CPU usage kept as a numeric column
-    - parquet instead of CSV (keeps the `labels` lists intact)
-"""
-
 import json
 import re
 from dataclasses import dataclass
