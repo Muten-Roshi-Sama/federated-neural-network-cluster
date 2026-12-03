@@ -458,7 +458,57 @@ def build_windows(df: pd.DataFrame, vocab: Vocabulary, group_vocab: Vocabulary,
 
 
 
+# ------- 5. Sequences → LSTM input --------------------------------------------
 
+@dataclass
+class Sequences:
+    """DeepLog-style samples: the last `h` event IDs of ONE source → the event that came next.
+    Row i of X, y and meta = sample i. Sequences never mix sources."""
+    X:    np.ndarray        # (n_samples, h) int32: the history (h event IDs, oldest first)
+    y:    np.ndarray        # (n_samples,)   int32: the event that actually came next
+    meta: pd.DataFrame      # per sample: source, split, window (minute of the next event), attack (0/1)
+
+    def __len__(self) -> int:
+        return len(self.y)
+
+    def mask(self, split: str, benign_only: bool = False) -> np.ndarray:
+        """True for the samples of one split; optionally only samples without any attack line."""
+        m = (self.meta["split"] == split).to_numpy()
+        if benign_only:
+            m &= (self.meta["attack"] == 0).to_numpy()
+        return m
+
+
+def build_sequences(df: pd.DataFrame, vocab: Vocabulary, split: Split,
+                    h: int = 10, freq: str = "1min") -> Sequences:
+    """Per source: slide over its events in time order; each position gives (last h events → next event).
+    `vocab` decides the events: template vocabulary (fine) or group vocabulary (coarse)."""
+    start = pd.Timestamp(split.train[0], tz="UTC")
+    end   = pd.Timestamp(split.test[1], tz="UTC")
+    df = df[(df["datetime"] >= start) & (df["datetime"] < end)]
+
+    ids     = vocab.encode(df)                                              # event ID of every line
+    window  = ((df["datetime"] - start) // pd.Timedelta(freq)).to_numpy()  # same minute numbering as Part 4
+    attack  = df["attack"].to_numpy()
+    splits  = assign_split(df["datetime"], split).to_numpy()
+    sources = df["source"].to_numpy()
+
+    Xs, ys, metas = [], [], []
+    for src in pd.unique(sources):
+        rows = np.flatnonzero(sources == src)            # this source's lines, still in time order
+        if len(rows) <= h:
+            continue
+        slices = np.lib.stride_tricks.sliding_window_view(ids[rows], h + 1)                  # (n, h+1)
+        any_attack = np.lib.stride_tricks.sliding_window_view(attack[rows], h + 1).max(axis=1)
+        nxt = rows[h:]                                    # the "next" line of every sample
+        Xs.append(slices[:, :h])
+        ys.append(slices[:, h])
+        metas.append(pd.DataFrame({"source": src, "split": splits[nxt],
+                                   "window": window[nxt], "attack": any_attack.astype("int8")}))
+
+    return Sequences(np.concatenate(Xs).astype(np.int32),
+                     np.concatenate(ys).astype(np.int32),
+                     pd.concat(metas, ignore_index=True))
 
 
 
