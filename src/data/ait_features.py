@@ -1,4 +1,5 @@
-"""
+"""AIT-LDS v2.1 features (stage 2): one silo's timeline (stage-1 parquet) → model inputs.
+
 Silo-agnostic: the only silo-specific setting is the time split, in SPLITS.
 
 
@@ -13,8 +14,6 @@ shaw.parquet (stage 1)
     │
     └─ 6. Class `AITFeatures`: build / save / load (like AITSilo)
 
-
-Silo-agnostic: the only silo-specific setting is the time split, in SPLITS.
 
 """
 
@@ -384,6 +383,90 @@ def add_groups(df: pd.DataFrame) -> pd.DataFrame:
     df["group"] = [GROUPERS.get(s, lambda t: t.split()[0] if t else "?")(t)
                    for s, t in zip(df["source"], df["template"])]
     return df
+
+
+
+
+
+
+
+
+
+
+# ------- 4. Windows -> count vectors (AE, VAE input) ---------------------------
+
+@dataclass
+class Windows:
+    """The timeline cut into fixed windows. Row i of every table/array = window i."""
+    meta:   pd.DataFrame            # start, split, lines, attack_lines, attack (0/1)
+    steps:  pd.DataFrame            # attack lines per attack step (one column per step)
+    blocks: dict[str, np.ndarray]   # feature blocks: 'template', 'group' (counts), 'cpu' (mean, max)
+
+    def __len__(self) -> int:
+        return len(self.meta)
+
+    def X(self, use: tuple[str, ...] = ("template", "group", "cpu")) -> np.ndarray:
+        """Model input: the chosen feature blocks side by side → shape (n_windows, n_features)."""
+        return np.hstack([self.blocks[b] for b in use]).astype(np.float32)
+
+    def mask(self, split: str, benign_only: bool = False) -> np.ndarray:
+        """True for the windows of one split ('train'/'val'/'test'); optionally only attack-free ones."""
+        m = (self.meta["split"] == split).to_numpy()
+        if benign_only:
+            m &= (self.meta["attack"] == 0).to_numpy()
+        return m
+
+
+def _count(window_idx: np.ndarray, ids: np.ndarray, n_windows: int, n_ids: int) -> np.ndarray:
+    """counts[w, i] = number of lines that fall in window w and have ID i."""
+    counts = np.zeros((n_windows, n_ids), dtype=np.float32)
+    np.add.at(counts, (window_idx, ids), 1)
+    return counts
+
+
+def build_windows(df: pd.DataFrame, vocab: Vocabulary, group_vocab: Vocabulary,
+                  split: Split, freq: str = "1min") -> Windows:
+    """Cut the timeline into `freq` windows (empty ones included) and describe each with numbers + labels."""
+    start = pd.Timestamp(split.train[0], tz="UTC")
+    end   = pd.Timestamp(split.test[1], tz="UTC")
+    starts = pd.date_range(start, end, freq=freq, inclusive="left")    # every window start, e.g. each minute
+
+    df = df[(df["datetime"] >= start) & (df["datetime"] < end)]
+    w = ((df["datetime"] - start) // pd.Timedelta(freq)).to_numpy()   # window number of every line
+    n = len(starts)
+
+    # --- features ---
+    template_counts = _count(w, vocab.encode(df), n, len(vocab))
+    group_counts    = _count(w, group_vocab.encode(df), n, len(group_vocab))
+    cpu = (df.assign(w=w).groupby("w")["cpu_total"].agg(["mean", "max"])
+             .reindex(range(n))      # one row per window, NaN where no line at all
+             .ffill()                # no reading this minute → last known value
+             .fillna(0.0))           # before the very first reading
+
+    # --- labels (evaluation only) ---
+    meta = pd.DataFrame({"start": starts, "split": assign_split(pd.Series(starts), split).to_numpy()})
+    meta["lines"] = template_counts.sum(axis=1).astype(int)
+    meta["attack_lines"] = np.bincount(w, weights=df["attack"].to_numpy(), minlength=n).astype(int)
+    meta["attack"] = (meta["attack_lines"] > 0).astype("int8")
+
+    exploded = df.assign(w=w)[["w", "labels"]].dropna().explode("labels", ignore_index=True)
+    steps = pd.crosstab(exploded["w"], exploded["labels"]).reindex(range(n), fill_value=0)
+
+    return Windows(meta, steps, {"template": template_counts,
+                                 "group": group_counts,
+                                 "cpu": cpu.to_numpy(np.float32)})
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
