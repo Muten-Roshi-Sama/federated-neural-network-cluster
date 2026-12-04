@@ -17,10 +17,14 @@ shaw.parquet (stage 1)
 
 """
 
-from dataclasses import dataclass
+
 import re
+import json
 import numpy as np
 import pandas as pd
+from pathlib import Path
+from dataclasses import dataclass, asdict
+
 
 from src.utils import STORE_ROOT
 from src.data.ait_preprocess import AITSilo, SOURCES
@@ -512,7 +516,97 @@ def build_sequences(df: pd.DataFrame, vocab: Vocabulary, split: Split,
 
 
 
+# ------- 6. One silo's features: build once, save, load everywhere -------------
 
+def _vocab_to_json(vocab: Vocabulary) -> dict:
+    return {"column": vocab.column, "ids": [[s, v, i] for (s, v), i in vocab.ids.items()]}
+
+
+def _vocab_from_json(data: dict) -> Vocabulary:
+    return Vocabulary({(s, v): i for s, v, i in data["ids"]}, data["column"])
+
+
+class AITFeatures:
+    """All model inputs of one silo (stage 2), built from its stage-1 parquet.
+
+    Usage:
+        feats = AITFeatures("shaw").build()     # templates → vocabularies → windows → sequences   (~1 min)
+        feats.save()                            # → datasets/processed/ait/features/shaw/
+        feats = AITFeatures("shaw").load()      # later sessions, notebooks 05/06                   (seconds)
+
+    Rebuild + save after changing any rule (templates, groups, split…): saved features are otherwise stale.
+    """
+
+    def __init__(self, silo: str, split: Split | None = None, freq: str = "1min", h: int = 10, min_count: int = 3):
+        self.silo = silo
+        self.split = split or SPLITS[silo]
+        self.freq, self.h, self.min_count = freq, h, min_count
+        self.vocab: Vocabulary | None = None
+        self.group_vocab: Vocabulary | None = None
+        self.windows: Windows | None = None
+        self.seq: dict[str, Sequences] = {}          # "template" / "group" → Sequences
+
+    @property
+    def out_dir(self) -> Path:
+        return FEATURES_ROOT / self.silo
+
+    def build(self) -> "AITFeatures":
+        """Stage-1 table → split → templates, groups → vocabularies (train only) → windows + sequences."""
+        df = AITSilo(self.silo).load()
+        df["split"] = assign_split(df["datetime"], self.split)
+        df = add_groups(add_templates(df))
+
+        train = df[df["split"] == "train"]
+        self.vocab       = build_vocab(train, "template", self.min_count)
+        self.group_vocab = build_vocab(train, "group", self.min_count)
+
+        self.windows = build_windows(df, self.vocab, self.group_vocab, self.split, self.freq)
+        self.seq = {"template": build_sequences(df, self.vocab, self.split, self.h, self.freq),
+                    "group":    build_sequences(df, self.group_vocab, self.split, self.h, self.freq)}
+        return self
+
+    def save(self) -> Path:
+        if self.windows is None:
+            raise RuntimeError("Nothing to save. Call build() first.")
+        d = self.out_dir
+        d.mkdir(parents=True, exist_ok=True)
+
+        config = {"silo": self.silo, "split": asdict(self.split), "freq": self.freq, "h": self.h,
+                  "min_count": self.min_count,
+                  "vocab": _vocab_to_json(self.vocab), "group_vocab": _vocab_to_json(self.group_vocab)}
+        (d / "config.json").write_text(json.dumps(config, indent=2))
+
+        self.windows.meta.to_parquet(d / "windows_meta.parquet")
+        self.windows.steps.to_parquet(d / "windows_steps.parquet")
+        np.savez_compressed(d / "windows_blocks.npz", **self.windows.blocks)
+        for name, s in self.seq.items():
+            np.savez_compressed(d / f"seq_{name}.npz", X=s.X, y=s.y)
+            s.meta.to_parquet(d / f"seq_{name}_meta.parquet")
+
+        mb = sum(f.stat().st_size for f in d.iterdir()) / 1e6
+        print(f"saved → {d}  ({mb:.1f} MB)")
+        return d
+
+    def load(self) -> "AITFeatures":
+        d = self.out_dir
+        if not (d / "config.json").exists():
+            raise FileNotFoundError(f"{d} not found. Run AITFeatures('{self.silo}').build().save() first.")
+
+        cfg = json.loads((d / "config.json").read_text())
+        self.split = Split(**{k: tuple(v) for k, v in cfg["split"].items()})
+        self.freq, self.h, self.min_count = cfg["freq"], cfg["h"], cfg["min_count"]
+        self.vocab       = _vocab_from_json(cfg["vocab"])
+        self.group_vocab = _vocab_from_json(cfg["group_vocab"])
+
+        blocks = np.load(d / "windows_blocks.npz")
+        self.windows = Windows(pd.read_parquet(d / "windows_meta.parquet"),
+                               pd.read_parquet(d / "windows_steps.parquet"),
+                               {k: blocks[k] for k in blocks.files})
+        self.seq = {}
+        for name in ("template", "group"):
+            arr = np.load(d / f"seq_{name}.npz")
+            self.seq[name] = Sequences(arr["X"], arr["y"], pd.read_parquet(d / f"seq_{name}_meta.parquet"))
+        return self
 
 
 
