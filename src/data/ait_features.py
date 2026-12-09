@@ -417,7 +417,7 @@ class Windows:
         """True for the windows of one split ('train'/'val'/'test'); optionally only attack-free ones."""
         m = (self.meta["split"] == split).to_numpy()
         if benign_only:
-            m &= (self.meta["attack"] == 0).to_numpy()
+            m = m & (self.meta["attack"] == 0).to_numpy()
         return m
 
 
@@ -479,7 +479,7 @@ class Sequences:
         """True for the samples of one split; optionally only samples without any attack line."""
         m = (self.meta["split"] == split).to_numpy()
         if benign_only:
-            m &= (self.meta["attack"] == 0).to_numpy()
+            m = m & (self.meta["attack"] == 0).to_numpy()
         return m
 
 

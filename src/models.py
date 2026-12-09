@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from src.utils import set_seed
 from torch.utils.data import TensorDataset, DataLoader
 
 def make_autoencoder(in_dim: int, bottleneck: int) -> nn.Module:
